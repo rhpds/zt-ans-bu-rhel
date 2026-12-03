@@ -76,11 +76,35 @@ cat > /tmp/aap-setup.yml << 'EOFAAP'
     controller_username: admin
     controller_password: ansible123!
     validate_certs: false
+    controller_api: "{{ controller_host }}/api/controller/v2"
+    workshop_organization: Workshop
+    workshop_inventory: Workshop Inventory
+    workshop_credential: Workshop Credential
+    workshop_user: rhel
+    workshop_groups:
+      web: [node01, node02]
+      db: [node03]
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: "{{ controller_username }}"
+      url_password: "{{ controller_password }}"
+      force_basic_auth: true
+      validate_certs: "{{ validate_certs }}"
+      follow_redirects: none
+      timeout: 5
   tasks:
+
+    - name: Wait for the authenticated AAP controller API
+      ansible.builtin.uri:
+        url: "{{ controller_api }}/config/"
+      register: aap_config
+      until: aap_config.status == 200 and aap_config.json.version is defined
+      retries: 30
+      delay: 4
 
     - name: Create Workshop Organization
       ansible.controller.organization:
-        name: "Workshop"
+        name: "{{ workshop_organization }}"
         description: "Ansible for RHEL Workshop Organization"
         state: present
         controller_host: "{{ controller_host }}"
@@ -89,106 +113,99 @@ cat > /tmp/aap-setup.yml << 'EOFAAP'
         validate_certs: "{{ validate_certs }}"
 
     - name: Add Machine Credential for managed nodes
+      no_log: true
       ansible.controller.credential:
-        name: 'Workshop Credential'
-        organization: Workshop
+        name: "{{ workshop_credential }}"
+        organization: "{{ workshop_organization }}"
         credential_type: Machine
         controller_host: "{{ controller_host }}"
         controller_username: "{{ controller_username }}"
         controller_password: "{{ controller_password }}"
         validate_certs: "{{ validate_certs }}"
         inputs:
-          username: rhel
+          username: "{{ workshop_user }}"
           password: ansible123!
 
     - name: Create Workshop Inventory
       ansible.controller.inventory:
-        name: "Workshop Inventory"
+        name: "{{ workshop_inventory }}"
         description: "RHEL nodes for workshop"
-        organization: Workshop
+        organization: "{{ workshop_organization }}"
+        kind: ''
         controller_host: "{{ controller_host }}"
         controller_username: "{{ controller_username }}"
         controller_password: "{{ controller_password }}"
         validate_certs: "{{ validate_certs }}"
         state: present
 
-    - name: Add web group to inventory
-      ansible.controller.group:
-        name: web
-        inventory: "Workshop Inventory"
-        controller_host: "{{ controller_host }}"
-        controller_username: "{{ controller_username }}"
-        controller_password: "{{ controller_password }}"
-        validate_certs: "{{ validate_certs }}"
-        state: present
-
-    - name: Add db group to inventory
-      ansible.controller.group:
-        name: db
-        inventory: "Workshop Inventory"
-        controller_host: "{{ controller_host }}"
-        controller_username: "{{ controller_username }}"
-        controller_password: "{{ controller_password }}"
-        validate_certs: "{{ validate_certs }}"
-        state: present
-
-    - name: Add node01 to inventory
+    - name: Add workshop hosts to the inventory
       ansible.controller.host:
-        name: node01
-        inventory: "Workshop Inventory"
+        name: "{{ item }}"
+        inventory: "{{ workshop_inventory }}"
         controller_host: "{{ controller_host }}"
         controller_username: "{{ controller_username }}"
         controller_password: "{{ controller_password }}"
         validate_certs: "{{ validate_certs }}"
         state: present
+      loop: "{{ workshop_groups.values() | list | flatten | unique }}"
 
-    - name: Add node02 to inventory
-      ansible.controller.host:
-        name: node02
-        inventory: "Workshop Inventory"
-        controller_host: "{{ controller_host }}"
-        controller_username: "{{ controller_username }}"
-        controller_password: "{{ controller_password }}"
-        validate_certs: "{{ validate_certs }}"
-        state: present
-
-    - name: Add node01 and node02 to web group
+    - name: Add workshop groups and their hosts to the inventory
       ansible.controller.group:
-        name: web
-        inventory: "Workshop Inventory"
-        hosts:
-          - node01
-          - node02
+        name: "{{ item.key }}"
+        inventory: "{{ workshop_inventory }}"
+        hosts: "{{ item.value }}"
         controller_host: "{{ controller_host }}"
         controller_username: "{{ controller_username }}"
         controller_password: "{{ controller_password }}"
         validate_certs: "{{ validate_certs }}"
         state: present
+      loop: "{{ workshop_groups | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
 
-    - name: Add node03 to inventory
-      ansible.controller.host:
-        name: node03
-        inventory: "Workshop Inventory"
-        controller_host: "{{ controller_host }}"
-        controller_username: "{{ controller_username }}"
-        controller_password: "{{ controller_password }}"
-        validate_certs: "{{ validate_certs }}"
-        state: present
+    - name: Verify the Workshop organization exists in AAP
+      ansible.builtin.uri:
+        url: "{{ controller_api }}/organizations/?name={{ workshop_organization | urlencode }}"
+      register: workshop_org
+      failed_when: workshop_org.status != 200 or workshop_org.json.count != 1
 
-    - name: Add node03 to db group
-      ansible.controller.group:
-        name: db
-        inventory: "Workshop Inventory"
-        hosts:
-          - node03
-        controller_host: "{{ controller_host }}"
-        controller_username: "{{ controller_username }}"
-        controller_password: "{{ controller_password }}"
-        validate_certs: "{{ validate_certs }}"
-        state: present
+    - name: Verify Workshop Inventory exists in the Workshop organization
+      ansible.builtin.uri:
+        url: "{{ controller_api }}/inventories/?organization={{ workshop_org.json.results[0].id }}&name={{ workshop_inventory | urlencode }}"
+      register: workshop_inventory_check
+      failed_when: >-
+        workshop_inventory_check.status != 200 or workshop_inventory_check.json.count != 1
+        or workshop_inventory_check.json.results[0].kind != ''
+
+    - name: Verify Workshop Credential is a configured Machine credential in Workshop
+      no_log: true
+      ansible.builtin.uri:
+        url: "{{ controller_api }}/credentials/?organization={{ workshop_org.json.results[0].id }}&name={{ workshop_credential | urlencode }}"
+      register: workshop_credential_check
+      failed_when: >-
+        workshop_credential_check.status != 200 or workshop_credential_check.json.count != 1
+        or workshop_credential_check.json.results[0].kind != 'ssh'
+        or workshop_credential_check.json.results[0].inputs.username | default('') != workshop_user
+        or not (workshop_credential_check.json.results[0].inputs.password | default(''))
+
+    - name: Read hosts and groups from the workshop inventory
+      no_log: true
+      ansible.builtin.uri:
+        url: "{{ controller_api }}/inventories/{{ workshop_inventory_check.json.results[0].id }}/script/?hostvars=0"
+      register: workshop_inventory_script
+
+    - name: Verify each workshop group includes its expected hosts
+      ansible.builtin.assert:
+        that:
+          - item.value | difference(workshop_inventory_script.json.get(item.key, {}).get('hosts', [])) | length == 0
+        fail_msg: "Workshop Inventory group {{ item.key }} must contain {{ item.value | join(', ') }}."
+      loop: "{{ workshop_groups | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
 
 EOFAAP
 
-ANSIBLE_COLLECTIONS_PATH="/root/ansible-automation-platform-containerized-setup/collections/:/root/.ansible/collections/" ansible-playbook /tmp/aap-setup.yml
+ANSIBLE_COLLECTIONS_PATH="/root/ansible-automation-platform-containerized-setup/collections/:/root/.ansible/collections/" \
+  ANSIBLE_NOCOLOR=1 ansible-playbook /tmp/aap-setup.yml || exit "$?"
 
 echo "Control node setup completed successfully!"
