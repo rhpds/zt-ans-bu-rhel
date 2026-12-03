@@ -60,7 +60,15 @@
 
   - name: Execute setup-node.sh if it exists
     when: r_script_test.stat.exists
-    shell: "sh -x /tmp/setup-scripts/setup-{{ ansible_host }}.sh > /tmp/setup-scripts/setup-{{ ansible_host }}.log 2>&1"
+    ansible.builtin.shell: |
+      setup_script={{ ('/tmp/setup-scripts/setup-' ~ ansible_host ~ '.sh') | quote }}
+      setup_log="${setup_script%.sh}.log"
+      sh -x "$setup_script" > "$setup_log" 2>&1 || {
+        setup_rc=$?
+        printf 'Setup failed with exit code %s. See %s on the lab host.\n' "$setup_rc" "$setup_log" >&2
+        awk '/^TASK \[/ { sub(/[[:space:]]+\*+$/, ""); task = $0 } END { if (task) print task }' "$setup_log" >&2
+        exit "$setup_rc"
+      }
     become: true
     register: r_result
     environment:
